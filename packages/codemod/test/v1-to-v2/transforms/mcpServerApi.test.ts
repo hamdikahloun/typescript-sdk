@@ -436,20 +436,60 @@ describe('zod import injection for wrapped shapes (sweep rollup)', () => {
         expect(result.diagnostics.some(d => d.message.includes('Added `import { z }'))).toBe(true);
     });
 
-    it('marks a non-import z binding instead of redeclaring it', () => {
+    it.each([
+        `const { z } = require('zod');`,
+        `import type { z } from './types';`,
+        `import { type ZodType as z } from 'zod';`,
+        `import type { z } from 'zod' with { 'resolution-mode': 'import' };`
+    ])('marks a conflicting z binding instead of redeclaring it: %s', binding => {
         const project = new Project({ useInMemoryFileSystem: true });
         const sourceFile = project.createSourceFile(
             'test.ts',
             [
                 `import { McpServer } from '@modelcontextprotocol/server';`,
-                `const { z } = require('zod');`,
+                binding,
                 `server.registerTool('t', { inputSchema: { name: nameSchema } }, cb);`,
                 ''
             ].join('\n')
         );
         const result = mcpServerApiTransform.apply(sourceFile, { projectType: 'server' });
+        expect(sourceFile.getFullText()).toContain(binding);
         expect(sourceFile.getFullText()).not.toContain(`import { z } from "zod"`);
-        expect(result.diagnostics.some(d => d.insertComment && d.message.includes('not a value import from zod'))).toBe(true);
+        expect(result.diagnostics.some(d => d.insertComment && d.line === 2 && d.message.includes('not a value import from zod'))).toBe(
+            true
+        );
+    });
+
+    it('flags a destructured z that shadows the type import', () => {
+        const project = new Project({ useInMemoryFileSystem: true });
+        const code = [
+            `import type { z } from 'zod';`,
+            `function mount({ z }: { z: number }) {`,
+            `    server.registerTool('t', { inputSchema: { name: nameSchema } }, cb);`,
+            `}`
+        ].join('\n');
+        const sourceFile = project.createSourceFile('test.ts', MCP_IMPORT + code);
+        const result = mcpServerApiTransform.apply(sourceFile, ctx);
+        expect(sourceFile.getFullText()).toContain("import type { z } from 'zod'");
+        expect(result.diagnostics).toContainEqual(expect.objectContaining({ insertComment: true, line: 3 }));
+    });
+
+    it.each([
+        ["import type { z } from 'zod';", "import { z } from 'zod';"],
+        ["import { type z, string } from 'zod';", "import { z, string } from 'zod';"],
+        ["import type { ZodType, z } from 'zod';", "import { type ZodType, z } from 'zod';"],
+        ["import type * as z from 'zod/v4';", "import * as z from 'zod/v4';"],
+        ["import type z from 'zod';", "import z from 'zod';"]
+    ])('reuses the z binding in %s when wrapping a raw shape', (before, after) => {
+        const result = applyTransform(`${before}\nserver.registerTool('t', { inputSchema: { name: nameSchema } }, cb);\n`);
+        expect(result).toContain(after);
+        expect(result.match(/from ['"]zod/g)).toHaveLength(1);
+        expect(result).toContain('inputSchema: z.object({ name: nameSchema })');
+    });
+
+    it('keeps a type-only z import when no raw shape is wrapped', () => {
+        const code = `import type { z } from 'zod';\nserver.registerTool('t', {}, cb);\n`;
+        expect(applyTransform(code)).toBe(MCP_IMPORT + code);
     });
 
     it('does not treat a type-only z import as a usable binding', () => {

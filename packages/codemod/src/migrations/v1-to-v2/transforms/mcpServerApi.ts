@@ -500,25 +500,42 @@ function flagRemovedTaskOptions(sourceFile: SourceFile, diagnostics: Diagnostic[
 function ensureZodImportForWraps(sourceFile: SourceFile, diagnostics: Diagnostic[]): void {
     const wrapped = diagnostics.some(d => d.message.includes(WRAP_NOTE));
     if (!wrapped) return;
-    // A value import named `z` (type-only imports are erased and cannot back a
-    // runtime z.object() call).
-    const zValueImport = sourceFile.getImportDeclarations().some(decl => {
-        if (decl.isTypeOnly()) return false;
-        if (decl.getNamespaceImport()?.getText() === 'z') return true;
-        if (decl.getDefaultImport()?.getText() === 'z') return true;
-        return decl.getNamedImports().some(ni => !ni.isTypeOnly() && (ni.getAliasNode()?.getText() ?? ni.getName()) === 'z');
-    });
-    if (zValueImport) return;
-    // `z` bound some other way (a variable, or a destructured require) — adding an
-    // import would redeclare it, and the existing binding may not be zod at all.
-    const zOtherBinding =
-        sourceFile.getVariableDeclaration('z') !== undefined ||
-        sourceFile.getDescendantsOfKind(SyntaxKind.BindingElement).some(be => be.getName() === 'z');
-    if (zOtherBinding) {
+    let conflict: Node | undefined =
+        sourceFile.getVariableDeclaration('z') ??
+        sourceFile.getDescendantsOfKind(SyntaxKind.BindingElement).find(be => be.getName() === 'z');
+
+    for (const decl of sourceFile.getImportDeclarations()) {
+        const named = decl.getNamedImports().find(ni => (ni.getAliasNode()?.getText() ?? ni.getName()) === 'z');
+        if (!named && decl.getNamespaceImport()?.getText() !== 'z' && decl.getDefaultImport()?.getText() !== 'z') continue;
+        if (!decl.isTypeOnly() && !named?.isTypeOnly()) return;
+        if (conflict) break;
+
+        // Type-only attributes such as resolution-mode cannot move to a value import.
+        const fromZod = ['zod', 'zod/v4'].includes(decl.getModuleSpecifierValue());
+        if (!fromZod || decl.getAttributes() || (named && !['z', 'default'].includes(named.getName()))) {
+            conflict = decl;
+            break;
+        }
+        // Promote only z, keeping sibling type imports erased under verbatimModuleSyntax.
+        if (decl.isTypeOnly()) {
+            decl.setIsTypeOnly(false);
+            for (const spec of decl.getNamedImports()) {
+                if (spec !== named) spec.setIsTypeOnly(true);
+            }
+        } else {
+            named?.setIsTypeOnly(false);
+        }
+        diagnostics.push({
+            ...info(sourceFile.getFilePath(), decl.getStartLineNumber(), 'Made `z` a value import for the wrapped raw shapes.'),
+            tag: 'zod-injected'
+        });
+        return;
+    }
+    if (conflict) {
         diagnostics.push(
             actionRequired(
                 sourceFile.getFilePath(),
-                sourceFile.getImportDeclarations()[0] ?? sourceFile,
+                conflict,
                 `Raw shapes were ${WRAP_NOTE.slice(0, -1)}, but \`z\` in this file is not a value import from zod — ` +
                     'wire the wrapped schemas to your zod instance manually (zod >=4.2.0 satisfies v2).'
             )
